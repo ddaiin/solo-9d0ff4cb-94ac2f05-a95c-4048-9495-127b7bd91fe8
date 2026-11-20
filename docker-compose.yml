@@ -21,16 +21,37 @@ services:
     environment:
       SLAVE_DB: /data/slave.db
       MASTER_URL: http://master:8000
-      DNS_PORT: "5353"
-      SYNC_INTERVAL: "0"   # 0 = sync only via POST /sync (e.g. from /docs)
+      DNS_PORT: "5353"          # bootstrap list, used until the list is changed
+      PORTS_FILE: /data/ports.json   # last committed list, survives restarts
+      SYNC_INTERVAL: "0"        # 0 = sync only via POST /sync (e.g. from /docs)
     volumes:
-      - slave-data:/data   # persists the last good version across restarts
+      - slave-data:/data        # zone version + port list persist across restarts
     ports:
-      - "8001:8000"        # HTTP API + /docs
-      - "5353:5353/udp"    # DNS
+      - "8001:8000"             # HTTP API + /docs (POST /ports lives here)
+      - "5353:5353/udp"         # old port
+      - "5354:5354/udp"         # new port, added at runtime via POST /ports
     depends_on:
       master:
         condition: service_healthy
+
+  # Optional: holds UDP port 5399 inside the slave's network namespace so the
+  # demo can show a busy-port rollback. Start with:
+  #   docker compose --profile conflict up --build
+  port-blocker:
+    profiles: ["conflict"]
+    image: python:3.12-slim
+    network_mode: "service:slave"   # same namespace as the slave
+    depends_on:
+      - slave
+    command:
+      - python
+      - -c
+      - |
+        import socket, time
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("0.0.0.0", 5399))
+        print("holding udp/5399", flush=True)
+        time.sleep(3600)
 
 volumes:
   master-data:

@@ -35,10 +35,20 @@ SLAVE_PORT = int(os.environ.get("SLAVE_PORT", "18081"))
 SLAVE_DNS_PORT = int(os.environ.get("SLAVE_DNS_PORT", "15353"))
 SLAVE2_PORT = int(os.environ.get("SLAVE2_PORT", "18082"))
 SLAVE2_DNS_PORT = int(os.environ.get("SLAVE2_DNS_PORT", "15354"))
+SLAVE3_PORT = int(os.environ.get("SLAVE3_PORT", "18083"))
+SLAVE3_DNS_PORT = int(os.environ.get("SLAVE3_DNS_PORT", "15360"))
+
+# Extra UDP ports used by the runtime port-list tests.
+P_ADD = int(os.environ.get("P_ADD", "15356"))
+P_BUSY = int(os.environ.get("P_BUSY", "15357"))
+P_CONC_A = int(os.environ.get("P_CONC_A", "15358"))
+P_CONC_B = int(os.environ.get("P_CONC_B", "15359"))
+P_FAIL_ADD = int(os.environ.get("P_FAIL_ADD", "15361"))
 
 MASTER = f"http://127.0.0.1:{MASTER_PORT}"
 SLAVE = f"http://127.0.0.1:{SLAVE_PORT}"
 SLAVE2 = f"http://127.0.0.1:{SLAVE2_PORT}"
+SLAVE3 = f"http://127.0.0.1:{SLAVE3_PORT}"
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -154,6 +164,36 @@ def wait_http(url: str, node: Node, timeout: float = 20.0) -> bool:
             return True
         time.sleep(0.25)
     return False
+
+
+def answers(port: int, name: str = "host1.lab.test", timeout: float = 1.0) -> bool:
+    """True if the slave answers an A query on `port` (any rcode but timeout)."""
+    try:
+        dns_query(name, dnsproto.QTYPE_A, port, timeout=timeout)
+        return True
+    except (socket.timeout, TimeoutError):
+        return False
+
+
+def port_is_free(port: int) -> bool:
+    """True if a fresh IPv4 UDP socket can bind `port` (i.e. nobody listens)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def free_udp_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("0.0.0.0", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
 
 
 # --------------------------------------------------------------------------
@@ -364,6 +404,192 @@ def main() -> int:
         check("sync recovers after master returns", st == 200 and body.get("serial") == new_serial, f"got {st} {body}")
         r = dns_query("back.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
         check("new record served after recovery", any(a["value"] == "10.7.7.7" for a in r["answers"]), json.dumps(r))
+
+        # ---- 11. runtime port list: add while keeping the old port ----------
+        print("\n== 11. port list: add new port, old port keeps answering ==")
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("GET /ports reports the bootstrap singleton",
+              st == 200 and body.get("ports") == [SLAVE_DNS_PORT], json.dumps(body))
+        p_new = free_udp_port()
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [SLAVE_DNS_PORT, p_new]})
+        check("add port -> applied, added=[new], removed=[]",
+              st == 200 and body.get("applied") is True and body.get("added") == [p_new]
+              and body.get("removed") == [] and body.get("ports") == sorted([SLAVE_DNS_PORT, p_new]),
+              f"got {st} {body}")
+        check("old port still answers after add", answers(SLAVE_DNS_PORT))
+        check("new port answers after add", answers(p_new))
+        st, body = http("GET", f"{SLAVE}/status")
+        check("status lists both ports",
+              st == 200 and body.get("dns_ports") == sorted([SLAVE_DNS_PORT, p_new]), json.dumps(body))
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [SLAVE_DNS_PORT, p_new]})
+        check("resubmitting the same list -> applied:false (no rebind)",
+              st == 200 and body.get("applied") is False and body.get("reason") == "unchanged",
+              f"got {st} {body}")
+
+        # ---- 12. validation --------------------------------------------------
+        print("\n== 12. port list validation ==")
+        for bad, why in (
+            ([], "empty list"),
+            ([SLAVE_DNS_PORT, SLAVE_DNS_PORT], "duplicate"),
+            ([SLAVE_DNS_PORT, 70000], "out of range"),
+        ):
+            st, body = http("POST", f"{SLAVE}/ports", {"ports": bad})
+            check(f"reject {why} -> 4xx, list unchanged",
+                  st is not None and 400 <= st < 500, f"got {st} {body}")
+        st, body = http("POST", f"{SLAVE}/ports", {})
+        check("missing ports field -> 422", st == 422, f"got {st} {body}")
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("validation failures did not touch the list",
+              st == 200 and body.get("ports") == sorted([SLAVE_DNS_PORT, p_new]), json.dumps(body))
+
+        # ---- 13. occupancy conflict -> rollback, old list keeps serving -----
+        print("\n== 13. busy new port -> whole request rolled back ==")
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        blocker.bind(("0.0.0.0", P_BUSY))
+        try:
+            p_other = free_udp_port()
+            st, body = http("POST", f"{SLAVE}/ports",
+                            {"ports": [SLAVE_DNS_PORT, p_new, p_other, P_BUSY]})
+            check("busy port -> 409", st == 409, f"got {st} {body}")
+            check("busy port message names the port", str(P_BUSY) in json.dumps(body), json.dumps(body))
+            check("port bound earlier in the failed batch was released",
+                  port_is_free(p_other), f"port {p_other} still bound")
+        finally:
+            blocker.close()
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("after rollback: committed list unchanged",
+              st == 200 and body.get("ports") == sorted([SLAVE_DNS_PORT, p_new]), json.dumps(body))
+        check("after rollback: kept port still answers", answers(SLAVE_DNS_PORT))
+        check("after rollback: other kept port still answers", answers(p_new))
+        check("after rollback: rolled-back port does not answer", not answers(p_other, timeout=0.3))
+
+        # ---- 14. config write failure -> rollback ---------------------------
+        print("\n== 14. config write failure -> rollback ==")
+        slave.stop()
+        slave.stop()
+        broken_dir = os.path.join(tmp, "ports-as-dir")
+        os.makedirs(broken_dir, exist_ok=True)
+        slave.env["PORTS_FILE"] = broken_dir  # a directory cannot be replaced
+        slave.start()
+        assert wait_http(f"{SLAVE}/status", slave), "slave did not restart with broken port config"
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("unwritable config: node still serves the bootstrap port",
+              st == 200 and body.get("ports") == [SLAVE_DNS_PORT], json.dumps(body))
+        p_fail = free_udp_port()
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [SLAVE_DNS_PORT, p_fail]})
+        check("config write failure -> 5xx", st is not None and st >= 500, f"got {st} {body}")
+        check("new port from failed write released", port_is_free(p_fail), f"port {p_fail} still bound")
+        check("old port still answers after failed write", answers(SLAVE_DNS_PORT))
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("after failed write: committed list unchanged",
+              st == 200 and body.get("ports") == [SLAVE_DNS_PORT], json.dumps(body))
+
+        # ---- 15. concurrent submissions -------------------------------------
+        print("\n== 15. concurrent whole-list submissions ==")
+        slave.stop()
+        del slave.env["PORTS_FILE"]  # back to the default location
+        slave.start()
+        assert wait_http(f"{SLAVE}/status", slave), "slave did not restart"
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [SLAVE_DNS_PORT]})
+        check("reset list before concurrency test", st == 200 and body.get("ports") == [SLAVE_DNS_PORT], f"{st} {body}")
+        lists = [
+            [SLAVE_DNS_PORT],
+            [SLAVE_DNS_PORT, P_CONC_A],
+            [SLAVE_DNS_PORT, P_CONC_A, P_CONC_B],
+            [P_CONC_A, P_CONC_B],
+            [SLAVE_DNS_PORT, P_CONC_B],
+        ]
+        results: list[tuple[int, dict]] = []
+        lock = threading.Lock()
+
+        def submit(i: int) -> None:
+            st, b = http("POST", f"{SLAVE}/ports", {"ports": lists[i % len(lists)]})
+            with lock:
+                results.append((st, b))
+
+        threads = [threading.Thread(target=submit, args=(i,)) for i in range(len(lists) * 4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("all concurrent submissions accepted",
+              len(results) == len(threads) and all(st == 200 for st, _ in results),
+              f"{[r for r in results if r[0] != 200][:3]}")
+        for st, b in results:
+            if st == 200 and b.get("applied"):
+                check(f"each applied switch reports exactly its list ({b.get('ports')})",
+                      b.get("ports") in [sorted(x) for x in lists], json.dumps(b))
+                break
+        st, body = http("GET", f"{SLAVE}/ports")
+        final = body.get("ports")
+        check("final list equals one submitted whole list",
+              st == 200 and final in [sorted(x) for x in lists], json.dumps(body))
+        for p in (SLAVE_DNS_PORT, P_CONC_A, P_CONC_B):
+            check(f"port {p} 'answers' iff it is in the final list",
+                  answers(p, timeout=0.4) == (p in final), f"final={final}")
+        check("ports not in the final list are closed (bindable)",
+              all(port_is_free(p) for p in (SLAVE_DNS_PORT, P_CONC_A, P_CONC_B) if p not in final),
+              f"final={final}")
+
+        # ---- 16. restart loads the last committed list ----------------------
+        print("\n== 16. restart reloads last committed list ==")
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [SLAVE_DNS_PORT, p_new]})
+        check("commit multi-port list before restart",
+              st == 200 and body.get("applied") is True, f"got {st} {body}")
+        slave.stop()
+        slave.start()
+        assert wait_http(f"{SLAVE}/status", slave), "slave did not restart"
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("after restart: list is the last committed one",
+              st == 200 and body.get("ports") == sorted([SLAVE_DNS_PORT, p_new])
+              and body.get("source") == "persisted", json.dumps(body))
+        check("after restart: first port answers", answers(SLAVE_DNS_PORT))
+        check("after restart: second port answers", answers(p_new))
+
+        # ---- 17. removing the old port: only new ports answer --------------
+        print("\n== 17. retire old port, keep new ==")
+        p_keep = free_udp_port()
+        st, body = http("POST", f"{SLAVE}/ports", {"ports": [p_keep]})
+        check("switch to a single new port",
+              st == 200 and body.get("added") == [p_keep]
+              and body.get("removed") == sorted([SLAVE_DNS_PORT, p_new]), f"got {st} {body}")
+        check("retired old port no longer answers", not answers(SLAVE_DNS_PORT, timeout=0.4))
+        check("retired second port no longer answers", not answers(p_new, timeout=0.4))
+        check("retired port socket is closed (bindable)", port_is_free(SLAVE_DNS_PORT))
+        check("surviving new port answers", answers(p_keep))
+        st, body = http("GET", f"{SLAVE}/ports")
+        check("GET /ports shows the single new port", st == 200 and body.get("ports") == [p_keep], json.dumps(body))
+
+        # ---- 18. untouched deployment keeps the single DNS_PORT ------------
+        print("\n== 18. deployment that never changed the list uses DNS_PORT only ==")
+        slave3 = Node("slave3", "dnslab.slave_app:app", SLAVE3_PORT, {
+            "SLAVE_DB": os.path.join(tmp, "slave3.db"),
+            "MASTER_URL": MASTER,
+            "DNS_PORT": str(SLAVE3_DNS_PORT),
+            "SYNC_INTERVAL": "0",
+        }, tmp)
+        try:
+            slave3.start()
+            assert wait_http(f"{SLAVE3}/status", slave3), "slave3 did not start"
+            st, body = http("GET", f"{SLAVE3}/ports")
+            check("fresh node: single bootstrap port, source=default",
+                  st == 200 and body.get("ports") == [SLAVE3_DNS_PORT] and body.get("source") == "default",
+                  json.dumps(body))
+            check("fresh node: bootstrap port answers", answers(SLAVE3_DNS_PORT))
+        finally:
+            slave3.stop()
+
+        # ---- 19. /docs exposes port management ------------------------------
+        print("\n== 19. /docs entry for port management ==")
+        st, spec = http("GET", f"{SLAVE}/openapi.json")
+        paths = spec.get("paths", {})
+        check("/docs reachable on slave with /ports", st == 200
+              and http("GET", f"{SLAVE}/docs")[0] == 200, f"got {st}")
+        check("openapi exposes GET+POST /ports",
+              "get" in paths.get("/ports", {}) and "post" in paths.get("/ports", {}),
+              json.dumps(sorted(paths.get("/ports", {}).keys())))
+        check("POST /ports takes a whole port list body",
+              "requestBody" in paths.get("/ports", {}).get("post", {}), json.dumps(paths.get("/ports", {}).get("post", {})))
 
     finally:
         slave.stop()
